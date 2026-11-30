@@ -2,7 +2,7 @@ import {
   memo,
   useEffect,
   useState,
-  type MouseEventHandler,
+  type MouseEvent,
   type PointerEventHandler,
   type ReactNode,
 } from "react";
@@ -62,7 +62,7 @@ interface ComposerPrimaryActionsProps {
   canResume?: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage?: boolean;
-  onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
+  onSubmitMessage?: (event: MouseEvent<HTMLButtonElement>, alternateModifier: boolean) => void;
   onResume?: () => void;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
@@ -270,13 +270,15 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     : undefined;
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
   const shortcutModifiers = useShortcutModifierState();
+  const isMac = isMacPlatform(navigator.platform);
+  const alternateModifierKey = isMac ? "metaKey" : "ctrlKey";
   const isQueuing =
     !isEditingQueuedMessage &&
     resolveComposerDispatchMode({
       running: isRunning,
       activeTurnDefault: followUpBehavior,
       canSteer,
-      alternateModifier: shortcutModifiers.metaKey || shortcutModifiers.ctrlKey,
+      alternateModifier: shortcutModifiers[alternateModifierKey],
     }) === "queue";
   const alternateAction = alternateComposerDispatchAction(followUpBehavior);
   const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
@@ -412,7 +414,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
               ? gt("Updating queued message")
               : gt("Submitting message")
             : null));
-  const modifier = isMacPlatform(navigator.platform) ? "⌘" : "Ctrl";
+  const modifier = isMac ? "⌘" : "Ctrl";
   const dispatchTooltip =
     alternateAction === "queue"
       ? alternateShortcutLabel
@@ -452,7 +454,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           return;
         }
         if (showResume) onResume?.();
-        else onSubmitMessage?.(event);
+        else onSubmitMessage?.(event, event[alternateModifierKey]);
       }}
       disabled={
         isBusyOrHeld ||

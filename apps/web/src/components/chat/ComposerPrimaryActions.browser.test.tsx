@@ -165,6 +165,35 @@ it("keeps a pending stop when the run id clears and resets it for a different ru
   expect(screen.getByRole("button", { name: "Stop generation" }).element()).toBeEnabled();
 });
 
+it.each([
+  { platform: "MacIntel", alternate: "Meta", ordinary: "Control" },
+  { platform: "Win32", alternate: "Control", ordinary: "Meta" },
+])("previews the modifier-click action on $platform", async ({ platform, alternate, ordinary }) => {
+  using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+  const props = setup();
+  await using screen = await render(
+    <ComposerPrimaryActions {...props} followUpBehavior="queue" hasSendableContent />,
+  );
+
+  for (const [key, label, alternateClick] of [
+    [ordinary, "Queue message", false],
+    [alternate, "Steer message", true],
+  ] as const) {
+    const modifiers = { metaKey: key === "Meta", ctrlKey: key === "Control" };
+    await act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key, ...modifiers })));
+    try {
+      const action = screen.getByRole("button", { name: label });
+      await expect.element(action).toBeVisible();
+      await act(() =>
+        action.element().dispatchEvent(new MouseEvent("click", { bubbles: true, ...modifiers })),
+      );
+      expect(props.onSubmitMessage).toHaveBeenLastCalledWith(expect.anything(), alternateClick);
+    } finally {
+      await act(() => window.dispatchEvent(new KeyboardEvent("keyup", { key })));
+    }
+  }
+});
+
 it("swaps the collapsed composer's send button for Stop while a turn can be stopped", async () => {
   const onInterrupt = vi.fn();
   const collapsed = (overrides: { canInterrupt?: boolean; hasSendableContent?: boolean } = {}) => (
