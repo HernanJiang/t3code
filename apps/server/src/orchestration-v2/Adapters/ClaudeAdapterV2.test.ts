@@ -19891,9 +19891,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect.each([true, false])(
-    "carries a rejected wake rate limit into the continuation failure (event=%s)",
-    (standaloneEvent) =>
+  it.effect.each([
+    { standaloneEvent: true, newerTurns: [] },
+    { standaloneEvent: false, newerTurns: [] },
+    { standaloneEvent: true, newerTurns: ["completed"] },
+    { standaloneEvent: false, newerTurns: ["completed"] },
+    { standaloneEvent: true, newerTurns: ["completed", "failed"] },
+  ] as const)(
+    "replays a rejected wake rate limit only while the thread has not recovered (event=$standaloneEvent, newer=$newerTurns)",
+    ({ standaloneEvent, newerTurns }) =>
       Effect.gen(function* () {
         const harness = yield* makeWakeHarness;
         const now = yield* DateTime.now;
@@ -19970,6 +19976,48 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
         );
 
+        for (const [index, status] of newerTurns.entries()) {
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make(`attempt-claude-wake-limit-newer-${index}`),
+              text: "Continue now.",
+              attachments: [],
+              providerTurnOrdinal: 2 + index,
+            }),
+          );
+          if (status === "completed") {
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                type: "rate_limit_event",
+                rate_limit_info: {
+                  status: "allowed",
+                  rateLimitType: "five_hour",
+                  resetsAt: resetsAt + 1_800,
+                },
+                uuid: "00000000-0000-4000-8000-000000000636",
+                session_id: WAKE_NATIVE_SESSION,
+              }),
+            );
+          }
+          yield* harness.offerAndWait(
+            makeResultFrame({
+              uuid: `00000000-0000-4000-8000-00000000063${7 + index}`,
+              ...(status === "completed"
+                ? { result: "I can continue." }
+                : {
+                    result: "You've hit your session limit.",
+                    isError: true,
+                    apiErrorStatus: 429,
+                    terminalReason: "api_error" as const,
+                  }),
+            }),
+          );
+          assert.equal((yield* Queue.take(harness.terminalReceipts)).status, status);
+        }
+
         yield* harness.runtime.startTurn(
           makeClaudeTestTurnInput({
             threadId: harness.threadId,
@@ -19978,14 +20026,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             attemptId: RunAttemptId.make("attempt-claude-wake-limit-2"),
             text: "Background task completed.",
             attachments: [],
-            providerTurnOrdinal: 2,
+            providerTurnOrdinal: 2 + newerTurns.length,
             messageCreatedBy: "agent",
             messageCreationSource: "provider",
           }),
         );
         const terminal = yield* Queue.take(harness.terminalReceipts);
-        assert.equal(terminal?.status, "failed");
-        if (terminal === undefined || terminal.status !== "failed") return;
+        const newerSuccess = newerTurns.at(-1) === "completed";
+        assert.equal(terminal.status, newerSuccess ? "completed" : "failed");
+        if (newerSuccess) assert.equal(yield* Queue.size(harness.systemNoticeReceipts), 0);
+        if (terminal.status !== "failed") return;
         assert.equal(terminal.failure.class, "usage_limit");
         assert.equal(terminal.failure.resetAt, "2026-09-25T01:10:00.000Z");
         if (standaloneEvent) {

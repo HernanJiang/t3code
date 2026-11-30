@@ -6810,6 +6810,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         );
         // A gateway's relative reset counts from the result's arrival, not its replay.
         const bufferedResultArrivals = new WeakMap<SDKMessage, DateTime.Utc>();
+        const supersededWakeLimits = new WeakSet<SDKResultMessage>();
         const wakeBuffers = yield* Ref.make(
           new Map<
             string,
@@ -13330,6 +13331,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               return;
             }
+            if (
+              status === "completed" &&
+              terminalFailure === null &&
+              !isClaudeProviderContinuationTurn(context.input) &&
+              message.subtype === "success" &&
+              message.num_turns > 0 &&
+              message.local_command == null
+            ) {
+              // A later successful model request supersedes rejections already buffered by this session.
+              const buffered = (yield* Ref.get(wakeBuffers)).get(
+                liveQuery.nativeThreadId,
+              )?.messages;
+              for (const entry of buffered ?? []) {
+                if (
+                  entry.type === "result" &&
+                  entry.subtype === "success" &&
+                  entry.api_error_status === 429
+                ) {
+                  supersededWakeLimits.add(entry);
+                }
+              }
+            }
             yield* finalizeActiveTurn({
               context,
               status,
@@ -15159,8 +15182,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   (entry) =>
                     entry.type === "result" && !isClaudeEmptyTaskNotificationSuccess(entry),
                 );
-                const lastResult =
-                  drained[replayResultIndex === -1 ? lastResultIndex : replayResultIndex];
+                const resultToReplay =
+                  replayResultIndex === -1 ? lastResultIndex : replayResultIndex;
+                const lastResult = drained[resultToReplay];
+                const supersededLimit =
+                  lastResult?.type === "result" &&
+                  supersededWakeLimits.has(lastResult) &&
+                  settledTurnByNativeThread.has(nativeThreadId);
                 const opaqueReplayTombstones = taskIdSetForNativeThread(
                   yield* Ref.get(opaqueBackgroundTaskReplayTombstonesByNativeThread),
                   nativeThreadId,
@@ -15171,13 +15199,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     entry.subtype === "task_notification" &&
                     opaqueReplayTombstones.has(entry.task_id),
                 );
-                for (const entry of drained) {
+                for (const [index, entry] of drained.entries()) {
                   if (
                     !(yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages.includes(entry)
                   ) {
                     continue;
                   }
-                  if (entry.type !== "result") {
+                  const obsoleteLimitFrame =
+                    supersededLimit &&
+                    index < resultToReplay &&
+                    (entry.type === "rate_limit_event" ||
+                      (entry.type === "assistant" &&
+                        entry.parent_tool_use_id === null &&
+                        entry.error === "rate_limit"));
+                  if (entry.type !== "result" && !obsoleteLimitFrame) {
                     yield* handleSdkMessage({ query: querySession.query, message: entry });
                   }
                   yield* Ref.update(wakeBuffers, (current) => {
@@ -15196,7 +15231,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   });
                 }
                 if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
-                  yield* handleSdkMessage({ query: querySession.query, message: lastResult });
+                  if (supersededLimit) {
+                    yield* finalizeActiveTurn({
+                      context,
+                      status: "completed",
+                      completedAt: yield* DateTime.now,
+                      result: lastResult,
+                    });
+                  } else {
+                    yield* handleSdkMessage({ query: querySession.query, message: lastResult });
+                  }
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
                   return;
                 }
